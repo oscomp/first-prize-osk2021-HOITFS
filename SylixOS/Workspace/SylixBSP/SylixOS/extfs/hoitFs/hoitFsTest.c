@@ -331,6 +331,9 @@ INT hoitTestFileOverWrite (INT  iArgC, PCHAR  ppcArgV[]) {
     /* 初始写入64个'1' */
     for (i=0 ; i<64 ; i++) {
         lseek(iFd, (i)*sizeof(CHAR), SEEK_SET);
+        if(i == 15){
+            printf("=========== TEST %d ===========\n", i);
+        }
         write(iFd, &data, sizeof(CHAR));
         writeData[i] = data;
     }
@@ -937,3 +940,157 @@ INT hoitTestGC(PHOIT_VOLUME pfs){
 
     close(iFd);
 }
+
+/*********************************************************************************************************
+ * EBS测试
+ * 向第一块sector写入一个inode和dirent，然后查看EBS区域的更新情况
+*********************************************************************************************************/
+INT hoitEBSTest(PHOIT_VOLUME pfs) {
+    PHOIT_CACHE_HDR     pcacheHdr = pfs->HOITFS_cacheHdr;
+    PHOIT_RAW_INODE     pRawInode;
+    PCHAR               pRawInodeData;
+    size_t              RawInodeLen = 16;
+    PHOIT_RAW_INFO      pRawInodeInfo;
+
+    PHOIT_RAW_DIRENT    pRawDirent;
+    PCHAR               pRawDirentData;
+    CHAR                RawDirentData[32] = "/temp file name for test\0";
+    size_t              RawDirentLen      = lib_strlen(RawDirentData)+1;
+    PHOIT_RAW_INFO      pRawDirentInfo;
+    size_t temp = sizeof(HOIT_RAW_INODE)+RawInodeLen*sizeof(UINT32);
+
+    printf("======================  hoit EBS test   ============================\n");
+    /* 初始化测试数据包括一个raw inode 和 raw dirent */
+    /* raw inode */
+    pRawInode = (PHOIT_RAW_INODE)__SHEAP_ALLOC(sizeof(HOIT_RAW_INODE)+RawInodeLen*sizeof(UINT32));
+    pRawInodeInfo = (PHOIT_RAW_INFO)__SHEAP_ALLOC(sizeof(HOIT_RAW_INFO));
+    if(pRawInode == LW_NULL || pRawInodeInfo == LW_NULL) {
+        printk("low memory\n");
+        return PX_ERROR;
+    }
+
+    pRawInode->file_type    = HOIT_FLAG_TYPE_INODE; 
+    pRawInode->flag         = UINT32_MAX;
+    pRawInode->ino          = 0;
+    pRawInode->magic_num    = HOIT_MAGIC_NUM;
+    pRawInode->offset       = 0;
+    pRawInode->totlen       = RawInodeLen;
+    pRawInode->version      = 1;
+    
+    pRawInodeData           = (PCHAR)pRawInode + sizeof(HOIT_RAW_INODE);
+    lib_memset(pRawInodeData, 2, RawInodeLen*sizeof(UINT32));
+
+    /* 标注过期只需要total len 和 phys_addr */
+    pRawInodeInfo->is_obsolete  = UINT32_MAX;
+    pRawInodeInfo->next_logic   = LW_NULL;
+    pRawInodeInfo->next_phys    = LW_NULL;
+    pRawInodeInfo->totlen       = pRawInode->totlen;
+
+    /* raw dirent */
+    pRawDirent = (PHOIT_RAW_DIRENT)__SHEAP_ALLOC(sizeof(HOIT_RAW_DIRENT)+RawDirentLen*sizeof(CHAR));
+    pRawDirentInfo = (PHOIT_RAW_INFO)__SHEAP_ALLOC(sizeof(HOIT_RAW_INFO));
+    if(pRawDirent == LW_NULL) {
+        printk("low memory\n");
+        return PX_ERROR;
+    }
+
+    pRawDirent->file_type   = HOIT_FLAG_TYPE_DIRENT;
+    pRawDirent->flag        = UINT32_MAX;
+    pRawDirent->ino         = 1;
+    pRawDirent->magic_num   = HOIT_MAGIC_NUM;
+    pRawDirent->pino        = 2;
+    pRawDirent->totlen      = RawDirentLen;
+    pRawDirent->version     = 1;
+
+    pRawDirentData = (PCHAR)pRawDirent + sizeof(HOIT_RAW_DIRENT);
+    lib_memcpy(pRawDirentData, RawDirentData, RawDirentLen);
+    pRawDirentInfo->is_obsolete  = UINT32_MAX;
+    pRawDirentInfo->next_logic   = LW_NULL;
+    pRawDirentInfo->next_phys    = LW_NULL;
+    pRawDirentInfo->totlen       = pRawDirent->totlen;
+
+    /* 写入测试数据，并检测EBS前8项 */
+    hoitCheckEBS(pfs, 0, 8);
+    printk("write pRawInode\n");
+    pRawInodeInfo->phys_addr = hoitWriteToCache(pcacheHdr, (PCHAR)pRawInode, sizeof(HOIT_RAW_INODE)+RawInodeLen*sizeof(UINT32));
+    hoitCheckEBS(pfs, 0, 8);
+    printk("write pRawDirent\n");
+    pRawDirentInfo->phys_addr = hoitWriteToCache(pcacheHdr, (PCHAR)pRawDirent, sizeof(HOIT_RAW_DIRENT)+RawDirentLen);
+    hoitCheckEBS(pfs, 0, 8);
+
+    /* 标注过期，并检测EBS前8项 */
+    printk("mark pRawInode obsolete\n");
+    __hoit_mark_obsolete(pfs, (PHOIT_RAW_HEADER)pRawInode, pRawInodeInfo);
+    hoitCheckEBS(pfs, 0, 8);
+    printk("mark pRawDirent obsolete\n");
+    __hoit_mark_obsolete(pfs, (PHOIT_RAW_HEADER)pRawDirent, pRawDirentInfo);
+    hoitCheckEBS(pfs, 0, 8);
+    return ERROR_NONE;
+}
+/*********************************************************************************************************
+ * EBS检查
+ * 检查某一块sector前n项数据
+ * 第一个参数为sector号，范围是0~26
+ * 第二个参数为检查前n个EBS表项的数量，范围是0~1K
+*********************************************************************************************************/
+INT hoitEBSCheckCmd(PHOIT_VOLUME pfs, INT  iArgC, PCHAR  ppcArgV[]) {
+    UINT32  sector_no;
+    UINT32  n;
+
+    if (pfs == LW_NULL || pfs->HOITFS_cacheHdr == LW_NULL){
+        printk("hoitEBSCheckCmd failed : pfs == NULL or cache header == NULL\n");
+        return PX_ERROR;
+    }
+    if (iArgC != 3) {
+        fprintf(stderr, "arguments error!\n");
+        return  (-ERROR_TSHELL_EPARAM);        
+    }
+    
+    sector_no   = lib_atoi(ppcArgV[1]);
+    n           = lib_atoi(ppcArgV[2]);
+    if (sector_no>26 || n > pfs->HOITFS_cacheHdr->HOITCACHE_PageAmount) {
+        fprintf(stderr, "arguments out of range!\n");
+        return  (-ERROR_TSHELL_EPARAM); 
+    }
+
+    hoitCheckEBS(pfs, sector_no, n);
+}
+/*********************************************************************************************************
+** 函数名称: hoitGetRawInfoMemCost
+** 功能描述: 获取整个文件系统中raw_info的内存占用情况
+** 输　入  :
+**          pfs                 文件卷
+** 输　出  :
+** 全局变量:
+** 调用模块:
+*********************************************************************************************************/
+VOID hoitGetRawInfoMemCost(PHOIT_VOLUME pfs){
+    PHOIT_ERASABLE_SECTOR pSector = pfs->HOITFS_cacheHdr->HOITCACHE_hoitfsVol->HOITFS_erasableSectorList;
+    INT iValidCount = 0;
+    INT iInvalidCount = 0;
+    while (pSector != LW_NULL)
+    {
+        PHOIT_RAW_INFO pRawInfo = pSector->HOITS_pRawInfoFirst;
+        PHOIT_RAW_INFO pRawNext = LW_NULL;
+        while(pRawInfo != LW_NULL){
+            pRawNext = pRawInfo->next_phys;
+            if(pRawInfo->is_obsolete == HOIT_FLAG_NOT_OBSOLETE){
+                iValidCount++;
+            }
+            else{
+                iInvalidCount++;
+            }
+            pRawInfo = pRawNext;
+        }
+
+        pSector = pSector->HOITS_next;
+    }
+
+    printf("====== RawInfo Mem Cost ======\n");
+    printf("Valid RawInfo Count: %d\n", iValidCount);
+    printf("Invalid RawInfo Count: %d\n", iInvalidCount);
+    printf("Total Mem Cost: %d Bytes\n", (iValidCount+iInvalidCount)*sizeof(HOIT_RAW_INFO));
+    return;
+}
+
+
